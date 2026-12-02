@@ -50,13 +50,26 @@ sudo systemctl enable --now vmagent
 # Biến môi trường tùy chọn: REMOTE_WRITE_URL MAX_DISK_USAGE=1GiB VMAGENT_HOST VMAGENT_ENV=prod REMOTE_WRITE_BEARER_TOKEN_FILE FORCE_CONFIG=1
 ```
 
-7. [vector.sh](./vector.sh) — Cài đặt Vector (APT chính thức) thu thập Docker logs -> VictoriaLogs & metrics -> VictoriaMetrics
+7. [vector.sh](./vector.sh) — Cài đặt Vector (APT chính thức) thu thập Docker logs -> VictoriaLogs (tùy chọn kết nối / cài kèm `node_exporter` -> VictoriaMetrics)
 ```bash
+# Mặc định: chỉ cài Vector + gom Docker logs -> VictoriaLogs (không kết nối node_exporter)
+VECTOR_ENV="prod" \
+VICTORIALOGS_URL="http://127.0.0.1:9428" \
+  bash <(wget -qO- https://raw.githubusercontent.com/ducconit/scripts/main/vector.sh)
+sudo systemctl enable --now vector
+
+# Option 1: kết nối với node_exporter đã cài sẵn trên máy -> VictoriaMetrics
 VECTOR_ENV="prod" \
 VICTORIALOGS_URL="http://127.0.0.1:9428" \
 VICTORIAMETRICS_URL="http://127.0.0.1:8428" \
-  bash <(wget -qO- https://raw.githubusercontent.com/ducconit/scripts/main/vector.sh)
-sudo systemctl enable --now vector
+  bash <(wget -qO- https://raw.githubusercontent.com/ducconit/scripts/main/vector.sh) --scrape-node-exporter
+
+# Option 2: 1 command cài cả node_exporter (127.0.0.1:9100) + Vector và tự kết nối sẵn
+VECTOR_ENV="prod" \
+VICTORIALOGS_URL="http://127.0.0.1:9428" \
+VICTORIAMETRICS_URL="http://127.0.0.1:8428" \
+  bash <(wget -qO- https://raw.githubusercontent.com/ducconit/scripts/main/vector.sh) --with-node-exporter
+
 # Config: /etc/vector/vector.yaml
-# Biến môi trường tùy chọn: VECTOR_ENV=prod VECTOR_HOST NODE_EXPORTER_URL=http://127.0.0.1:9100/metrics LOG_THROTTLE_PER_SEC=200 FORCE_CONFIG=1
+# Biến môi trường tùy chọn: VECTOR_ENV=prod VECTOR_HOST ENABLE_NODE_EXPORTER=1 WITH_NODE_EXPORTER=1 NODE_EXPORTER_LISTEN_ADDR=127.0.0.1:9100 NODE_EXPORTER_URL LOG_THROTTLE_PER_SEC=200 FORCE_CONFIG=1
 ```
