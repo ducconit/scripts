@@ -1,37 +1,124 @@
-#!/usr/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-version=$(curl  "https://api.github.com/repos/VictoriaMetrics/VictoriaMetrics/tags" | jq -r '.[0].name')
+FALLBACK_VERSION="v1.157.0"
+HTTP_LISTEN_ADDR="${HTTP_LISTEN_ADDR:-:8428}"
+RETENTION_PERIOD="${RETENTION_PERIOD:-30d}"
+SELF_SCRAPE_INTERVAL="${SELF_SCRAPE_INTERVAL:-10s}"
+MEMORY_ALLOWED_PERCENT="${MEMORY_ALLOWED_PERCENT:-60}"
+SERVICE_NAME="victoriametrics"
+DATA_DIR="/var/lib/victoria-metrics"
+BIN_PATH="/usr/local/bin/victoria-metrics-prod"
 
-# https://docs.victoriametrics.com/quick-start/#starting-vm-single-from-a-binary
-mkdir -p temp
-wget -q https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/$version/victoria-metrics-linux-amd64-$version.tar.gz -O temp/victoria-metrics.tar.gz
-sudo tar -xf temp/victoria-metrics.tar.gz -C /usr/local/bin
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo "amd64" ;;
+    aarch64|arm64) echo "arm64" ;;
+    *)
+      echo "Unsupported architecture: $(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+}
 
-sudo chmod +x /usr/local/bin/victoria-metrics-prod
-rm -r temp
+get_latest_version() {
+  local tag=""
+  if command -v curl >/dev/null 2>&1; then
+    tag=$(curl -fsSL "https://api.github.com/repos/VictoriaMetrics/VictoriaMetrics/releases/latest" \
+      | grep -m1 '"tag_name":' \
+      | sed -E 's/.*"([^"]+)".*/\1/' || true)
+  elif command -v wget >/dev/null 2>&1; then
+    tag=$(wget -qO- "https://api.github.com/repos/VictoriaMetrics/VictoriaMetrics/releases/latest" \
+      | grep -m1 '"tag_name":' \
+      | sed -E 's/.*"([^"]+)".*/\1/' || true)
+  fi
+  echo "${tag:-$FALLBACK_VERSION}"
+}
 
-sudo useradd -s /usr/sbin/nologin victoriametrics
-sudo mkdir -p /var/lib/victoria-metrics && sudo chown -R victoriametrics:victoriametrics /var/lib/victoria-metrics
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$dest"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q "$url" -O "$dest"
+  else
+    echo "Neither curl nor wget is installed." >&2
+    exit 1
+  fi
+}
 
-sudo tee -a /etc/systemd/system/victoriametrics.service <<EOT
+ARCH=$(detect_arch)
+VERSION_TAG="${VERSION:-$(get_latest_version)}"
+[[ "$VERSION_TAG" != v* ]] && VERSION_TAG="v${VERSION_TAG}"
+
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+TARBALL="$TMP_DIR/victoria-metrics.tar.gz"
+DOWNLOAD_URL="https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/${VERSION_TAG}/victoria-metrics-linux-${ARCH}-${VERSION_TAG}.tar.gz"
+
+echo "Downloading VictoriaMetrics ${VERSION_TAG} (${ARCH})..."
+download_file "$DOWNLOAD_URL" "$TARBALL"
+
+tar -xzf "$TARBALL" -C "$TMP_DIR" victoria-metrics-prod
+
+if ! getent group "$SERVICE_NAME" >/dev/null 2>&1; then
+  sudo groupadd -r "$SERVICE_NAME"
+fi
+if ! id -u "$SERVICE_NAME" >/dev/null 2>&1; then
+  sudo useradd -r -s /usr/sbin/nologin -g "$SERVICE_NAME" "$SERVICE_NAME"
+fi
+
+WAS_ACTIVE=0
+if systemctl is-active --quiet "$SERVICE_NAME"; then
+  WAS_ACTIVE=1
+  echo "Stopping running ${SERVICE_NAME} service for upgrade..."
+  sudo systemctl stop "$SERVICE_NAME"
+fi
+
+sudo install -m 0755 "$TMP_DIR/victoria-metrics-prod" "$BIN_PATH"
+sudo mkdir -p "$DATA_DIR"
+sudo chown -R "$SERVICE_NAME:$SERVICE_NAME" "$DATA_DIR"
+
+sudo tee "/etc/systemd/system/${SERVICE_NAME}.service" >/dev/null <<EOF
 [Unit]
 Description=VictoriaMetrics service
-After=network.target
+Documentation=https://docs.victoriametrics.com/
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=victoriametrics
-Group=victoriametrics
-ExecStart=/usr/local/bin/victoria-metrics-prod -storageDataPath=/var/lib/victoria-metrics -retentionPeriod=30d -selfScrapeInterval=10s
-SyslogIdentifier=victoriametrics
+User=${SERVICE_NAME}
+Group=${SERVICE_NAME}
+ExecStart=${BIN_PATH} \\
+  -storageDataPath=${DATA_DIR} \\
+  -httpListenAddr=${HTTP_LISTEN_ADDR} \\
+  -retentionPeriod=${RETENTION_PERIOD} \\
+  -selfScrapeInterval=${SELF_SCRAPE_INTERVAL} \\
+  -memory.allowedPercent=${MEMORY_ALLOWED_PERCENT}
+SyslogIdentifier=${SERVICE_NAME}
 Restart=always
 
 PrivateTmp=yes
 ProtectHome=yes
 NoNewPrivileges=yes
-
 ProtectSystem=full
 
 [Install]
 WantedBy=multi-user.target
-EOT
+EOF
+
+sudo systemctl daemon-reload
+if [ "$WAS_ACTIVE" -eq 1 ]; then
+  sudo systemctl restart "$SERVICE_NAME"
+fi
+
+echo ""
+echo "VictoriaMetrics ${VERSION_TAG} installed at ${BIN_PATH}"
+echo "Listen address: ${HTTP_LISTEN_ADDR} | Data dir: ${DATA_DIR}"
+echo "Next steps:"
+echo "  sudo systemctl enable --now ${SERVICE_NAME}"
+echo "  sudo systemctl status ${SERVICE_NAME}"
+echo "  sudo journalctl -u ${SERVICE_NAME} -f"
